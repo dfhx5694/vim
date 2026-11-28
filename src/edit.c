@@ -704,12 +704,12 @@ edit(
 	 * and the cursor is still in the completed word.  Only when there is
 	 * a match, skip this when no matches were found.
 	 */
-	if (ins_compl_active() && curwin->w_cursor.col >= ins_compl_col()
+	if (ins_compl_active() && ins_compl_cursor_in_range()
 		&& ins_compl_has_shown_match() && pum_wanted())
 	{
 	    // BS: Delete one character from "compl_leader".
 	    if ((c == K_BS || c == Ctrl_H)
-			&& curwin->w_cursor.col > ins_compl_col()
+			&& ins_compl_cursor_after_start()
 			&& (c = ins_compl_bs()) == NUL)
 		continue;
 

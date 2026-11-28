@@ -4630,6 +4630,278 @@ func Test_complete_multiline_marks()
   delfunc Omni_test
 endfunc
 
+" A completion item containing a line break must be inserted as real lines.
+" The 'longest' prefix and autocompletion used to put a NUL byte in the line
+" instead, because they inserted the text byte by byte.
+func Test_complete_multiline_newline_insert()
+  func OmniNewline(findstart, base)
+    if a:findstart
+      return 0
+    endif
+    return ["fooone\nootwo", "fooone\nootwoX"]
+  endfunc
+  set omnifunc=OmniNewline
+
+  " manual completion, the common prefix contains a newline
+  new
+  set completeopt=longest,menuone
+  call feedkeys("Sf\<C-X>\<C-O>\<Esc>", 'tx')
+  call assert_equal(['fooone', 'ootwo'], getline(1, '$'))
+  bw!
+
+  " autocompletion, select the match explicitly
+  call test_override('char_avail', 1)
+  new
+  set complete=o completeopt=longest,menuone autocomplete
+  call feedkeys("Sf\<C-N>\<Esc>", 'tx')
+  call assert_equal(['fooone', 'ootwo'], getline(1, '$'))
+  bw!
+
+  " autocompletion: check the preview while it is displayed.  The common
+  " prefix contains a newline while the shown match does not.
+  new
+  set complete=o completeopt=longest,menuone autocomplete
+  inoremap <buffer> <F5> <Cmd>call assert_equal(['fooone', 'ootwo'], getline(1, '$'))<CR>
+  call feedkeys("if\<F5>\<Esc>", 'tx')
+  iunmap <buffer> <F5>
+  bw!
+  call test_override('char_avail', 0)
+
+  " completefunc uses the same insertion code as omnifunc
+  new
+  set complete& noautocomplete completeopt=longest,menuone
+  let &completefunc = function('OmniNewline')
+  call feedkeys("if\<C-X>\<C-U>\<Esc>", 'tx')
+  call assert_equal(['fooone', 'ootwo'], getline(1, '$'))
+  bw!
+  set completefunc&
+
+  " the popup menu must be below the inserted multi-line text
+  func CheckMultiPum()
+    let pos = pum_getpos()
+    call assert_true(pos.row >= 2, string(pos))
+  endfunc
+  new
+  set complete& noautocomplete completeopt=longest,menuone
+  inoremap <buffer> <F5> <Cmd>call CheckMultiPum()<CR>
+  call feedkeys("if\<C-X>\<C-O>\<F5>\<Esc>", 'tx')
+  iunmap <buffer> <F5>
+  bw!
+  delfunc CheckMultiPum
+
+  set omnifunc& completeopt& complete& autocomplete&
+  delfunc OmniNewline
+endfunc
+
+" With 'longest' the common prefix itself may contain a line break.  The
+" completion menu must be placed below the inserted text, not over its
+" continuation line.
+func Test_pum_multiline_longest()
+  CheckScreendump
+
+  let lines =<< trim END
+    func OmniNewline(findstart, base)
+      if a:findstart
+        return 0
+      endif
+      return ["fooone\nootwo", "fooone\nootwoX"]
+    endfunc
+    set omnifunc=OmniNewline
+    set completeopt=longest,menuone noignorecase
+  END
+
+  call writefile(lines, 'Xpummultilongest', 'D')
+  let buf = RunVimInTerminal('-S Xpummultilongest', {'rows': 10})
+  call term_sendkeys(buf, "if\<C-X>\<C-O>")
+  call TermWait(buf, 50)
+  call VerifyScreenDump(buf, 'Test_pum_multiline_longest_01', {})
+
+  call term_sendkeys(buf, "\<C-N>")
+  call TermWait(buf, 50)
+  call VerifyScreenDump(buf, 'Test_pum_multiline_longest_02', {})
+
+  call term_sendkeys(buf, "\<C-E>\<Esc>")
+  call StopVimInTerminal(buf)
+endfunc
+
+" Editing a multi-line completion match must not destroy the lines above the
+" cursor.  The leader has to be rebuilt from all the lines of the inserted
+" match, and the preinsert preview state is no longer a single column.
+func Test_complete_multiline_edit()
+  func OmniEdit(findstart, base)
+    if a:findstart
+      let line = getline('.')
+      let start = col('.') - 1
+      while start > 0 && line[start - 1] =~ '\k'
+        let start -= 1
+      endwhile
+      return start
+    endif
+    return ["fooone\nootwo", "fooone\nootwoX"]
+  endfunc
+  set omnifunc=OmniEdit noignorecase
+
+  " manual completion: backspace deletes one character from the last line
+  new
+  set completeopt=menuone
+  call feedkeys("if\<C-X>\<C-O>\<BS>\<Esc>", 'tx')
+  call assert_equal(['fooone', 'ootw'], getline(1, '$'))
+  bw!
+
+  " typing a character rebuilds the leader across the lines
+  new
+  set completeopt=menuone
+  call feedkeys("if\<C-X>\<C-O>o\<Esc>", 'tx')
+  call assert_equal(['fooone', 'ootwoo'], getline(1, '$'))
+  bw!
+
+  " CTRL-L takes a character from the match using the cross-line length
+  new
+  set completeopt=menuone
+  call feedkeys("if\<C-X>\<C-O>\<BS>\<C-L>\<Esc>", 'tx')
+  call assert_equal(['fooone', 'ootwoo'], getline(1, '$'))
+  bw!
+
+  " backspacing past the end of the continuation line keeps the first line
+  new
+  set completeopt=menuone
+  call feedkeys("if\<C-X>\<C-O>\<BS>\<BS>\<BS>\<BS>\<BS>\<BS>\<Esc>", 'tx')
+  call assert_equal(['fooone'], getline(1, '$'))
+  bw!
+
+  " manual completion with "longest"
+  new
+  set completeopt=longest,menuone
+  call feedkeys("if\<C-X>\<C-O>\<C-N>\<BS>\<Esc>", 'tx')
+  call assert_equal(['fooone', 'ootw'], getline(1, '$'))
+  bw!
+
+  " a multi-line preview must put the cursor back at the end of the leader
+  func CheckMultiCursor()
+    call assert_equal(1, line('.'))
+    call assert_equal(2, col('.'))
+  endfunc
+  new
+  set completeopt=preinsert,menuone
+  inoremap <buffer> <F5> <Cmd>call CheckMultiCursor()<CR>
+  call feedkeys("if\<C-X>\<C-O>\<F5>\<Esc>", 'tx')
+  iunmap <buffer> <F5>
+  bw!
+  delfunc CheckMultiCursor
+
+  " "preinsert": the preview is removed on backspace, like for a single-line
+  " match, and Escape or Delete restores the leader.
+  set complete& noautocomplete
+  new
+  set completeopt=preinsert,menuone
+  call feedkeys("if\<C-X>\<C-O>\<BS>\<Esc>", 'tx')
+  " Depending on when the preview is removed, either the leader or an empty
+  " line remains.  The first line must never survive with the match text.
+  call assert_true(getline(1, '$') == [''] || getline(1, '$') == ['f'],
+	\ string(getline(1, '$')))
+  bw!
+  new
+  set completeopt=preinsert,menuone
+  call feedkeys("if\<C-X>\<C-O>\<Esc>", 'tx')
+  call assert_equal(['f'], getline(1, '$'))
+  bw!
+  new
+  set completeopt=preinsert,menuone
+  call feedkeys("if\<C-X>\<C-O>\<Del>\<Esc>", 'tx')
+  call assert_equal(['f'], getline(1, '$'))
+  bw!
+
+  " autocompletion: select the match, then backspace
+  call test_override('char_avail', 1)
+  new
+  set complete=o autocomplete completeopt=menuone
+  call feedkeys("if\<C-N>\<BS>\<Esc>", 'tx')
+  call assert_equal(['fooone', 'ootw'], getline(1, '$'))
+  bw!
+
+  " autocompletion with "preinsert"
+  new
+  set complete=o autocomplete completeopt=preinsert,menuone
+  call feedkeys("if\<BS>\<Esc>", 'tx')
+  call assert_true(getline(1, '$') == [''] || getline(1, '$') == ['f'],
+	\ string(getline(1, '$')))
+  bw!
+  new
+  set complete=o autocomplete completeopt=preinsert,menuone
+  call feedkeys("if\<Esc>", 'tx')
+  call assert_equal(['f'], getline(1, '$'))
+  bw!
+
+  " autocompletion with "longest"
+  new
+  set complete=o autocomplete completeopt=longest,menuone
+  call feedkeys("if\<C-N>\<BS>\<Esc>", 'tx')
+  call assert_equal(['fooone', 'ootw'], getline(1, '$'))
+  bw!
+  call test_override('char_avail', 0)
+
+  " rebuilding the leader must not add the open_line() indent twice
+  new
+  set complete& noautocomplete completeopt=menuone noautoindent noexpandtab
+  call setline(1, '  f')
+  call feedkeys("A\<C-X>\<C-O>\<BS>\<BS>\<Esc>", 'xt')
+  call assert_equal(['  fooone', '  oot'], getline(1, '$'))
+  bw!
+
+  set omnifunc& completeopt& complete& autocomplete& autoindent& expandtab&
+      \ ignorecase&
+  delfunc OmniEdit
+endfunc
+
+" Redo of an accepted multi-line match must replay the line breaks as new
+" lines, not as NUL bytes in a single line.
+func Test_complete_multiline_redo()
+  func OmniRedo(findstart, base)
+    if a:findstart
+      return 0
+    endif
+    return ["fooone\nootwo"]
+  endfunc
+  set omnifunc=OmniRedo completeopt=menuone noignorecase
+
+  new
+  call feedkeys("if\<C-X>\<C-O>\<Esc>", 'tx')
+  call assert_equal(['fooone', 'ootwo'], getline(1, '$'))
+  call feedkeys("u.", 'x')
+  call assert_equal(['fooone', 'ootwo'], getline(1, '$'))
+  bw!
+
+  " after editing the leader the redo buffer contains the multi-line leader
+  new
+  call feedkeys("if\<C-X>\<C-O>\<BS>\<Esc>", 'tx')
+  call assert_equal(['fooone', 'ootw'], getline(1, '$'))
+  call feedkeys("u.", 'x')
+  call assert_equal(['fooone', 'ootw'], getline(1, '$'))
+  bw!
+
+  " autocompletion uses the same redo path
+  call test_override('char_avail', 1)
+  new
+  set complete=o autocomplete
+  call feedkeys("if\<C-N>\<Esc>", 'tx')
+  call assert_equal(['fooone', 'ootwo'], getline(1, '$'))
+  call feedkeys("u.", 'x')
+  call assert_equal(['fooone', 'ootwo'], getline(1, '$'))
+  bw!
+  call test_override('char_avail', 0)
+
+  " 'longest' inserts the prefix as real lines, redo must do the same
+  new
+  set complete& noautocomplete completeopt=longest,menuone
+  call feedkeys("if\<C-X>\<C-O>\<Esc>", 'tx')
+  call feedkeys("u.", 'x')
+  call assert_equal(['fooone', 'ootwo'], getline(1, '$'))
+  bw!
+
+  set omnifunc& completeopt& complete& autocomplete& ignorecase&
+  delfunc OmniRedo
+endfunc
+
 func Test_complete_match_count()
   func! PrintMenuWords()
     let info = complete_info(["selected", "matches"])

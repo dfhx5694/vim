@@ -38,6 +38,7 @@ static int pum_win_row;
 static int pum_win_height;
 static int pum_win_col;
 static int pum_win_wcol;
+static int pum_win_wrow = -1;
 static int pum_win_width;
 
 // Some parts are not updated when a popup menu is visible.  Setting this flag
@@ -296,8 +297,10 @@ pum_display(
 	int	    size,
 	int	    selected,   // index of initially selected item, -1 if
 				// out of range
-	int	    pum_wcol)   // screen column to align the menu to, or -1
+	int	    pum_wcol,   // screen column to align the menu to, or -1
 				// to use the cursor column
+	int	    pum_wrow)   // screen row to place the menu below, or -1
+				// to use the cursor row
 {
     int	    cursor_col;
     int	    above_row;
@@ -329,10 +332,12 @@ pum_display(
 	    // cmdline completion popup menu
 	    pum_win_row = cmdline_row;
 	else
-	    pum_win_row = curwin->w_wrow + W_WINROW(curwin);
+	    pum_win_row = (pum_wrow >= 0 ? pum_wrow : curwin->w_wrow)
+					    + W_WINROW(curwin);
 	pum_win_height = curwin->w_height;
 	pum_win_col = curwin->w_wincol;
 	pum_win_wcol = pum_wcol >= 0 ? pum_wcol : curwin->w_wcol;
+	pum_win_wrow = pum_wrow;
 	pum_win_width = curwin->w_width;
 
 #if defined(FEAT_QUICKFIX)
@@ -1736,7 +1741,7 @@ pum_may_redraw(void)
 	// Use the remembered w_wcol value, the cursor may have moved when a
 	// completion was inserted, but we want the menu in the same position.
 	pum_undisplay();
-	pum_display(array, len, selected, pum_win_wcol);
+	pum_display(array, len, selected, pum_win_wcol, pum_win_wrow);
     }
 }
 
