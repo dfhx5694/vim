@@ -904,6 +904,12 @@ arg_sort_how(type_T *type, type_T *decl_type UNUSED, argcontext_T *context)
     return FAIL;
 }
 
+    static int
+arg_func(type_T *type, type_T *decl_type UNUSED, argcontext_T *context)
+{
+    return check_arg_type(&t_func_any, type, context);
+}
+
 /*
  * Check an expression argument, can be a string, funcref or partial.
  * Also accept a bool, a constant resulting from compiling a string argument.
@@ -1245,6 +1251,7 @@ static argcheck_T arg1_chan_or_job[] = {arg_chan_or_job};
 static argcheck_T arg1_dict_any[] = {arg_dict_any};
 static argcheck_T arg1_dict_or_string[] = {arg_dict_any_or_string};
 static argcheck_T arg1_float_or_nr[] = {arg_float_or_nr};
+static argcheck_T arg1_func[] = {arg_func};
 static argcheck_T arg1_job[] = {arg_job};
 static argcheck_T arg1_list_any[] = {arg_list_any};
 static argcheck_T arg1_tuple_any[] = {arg_tuple_any};
@@ -2323,6 +2330,9 @@ static const funcentry_T global_functions[] =
     {"complete_info",	0, 1, FEARG_1,	    arg1_list_string,
 			"what",
 			ret_dict_any,	    f_complete_info},
+    {"complete_refresh",	1, 1, FEARG_1,	    arg1_func,
+			"source",
+			ret_bool,	    f_complete_refresh},
     {"confirm",		1, 4, FEARG_1,	    arg4_string_string_number_string,
 			"msg, choices, default, type",
 			ret_number,	    f_confirm},
@@ -6599,6 +6609,7 @@ static struct
     {arg_filter_func,		"string,func"},
     {arg_float_or_nr,		"float,number"},
     {arg_foreach_func,		"string,func"},
+    {arg_func,			"func"},
     {arg_get1,			"blob,list<any>,tuple<any>,dict<any>,func"},
     {arg_item_of_prev,		"any"},
     {arg_job,			"job"},

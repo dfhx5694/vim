@@ -84,5 +84,6 @@ void ins_compl_clear_autocomplete_delay(void);
 bool ins_compl_autocomplete_pending(void);
 long ins_compl_autocomplete_elapsed(void);
 void free_insexpand_stuff(void);
+void f_complete_refresh(typval_T *argvars, typval_T *rettv);
 void f_preinserted(typval_T *argvars, typval_T *rettv);
 // vim: ft=c

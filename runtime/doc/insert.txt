@@ -1,4 +1,4 @@
-*insert.txt*	For Vim version 9.2.  Last change: 2026 Oct 25
+*insert.txt*	For Vim version 9.2.  Last change: 2026 Dec 10
 
 
 		  VIM REFERENCE MANUAL	  by Bram Moolenaar
@@ -1239,6 +1239,8 @@ For example, the function can contain this: >
 <
 If looking for matches is time-consuming, |complete_check()| may be used to
 maintain responsiveness.
+When asynchronous matches arrive for a function source in 'complete', use
+|complete_refresh()| to refresh that source once.
 
 						*complete-items*
 Each list item can either be a string or a Dictionary.  When it is a string it

@@ -2000,7 +2000,7 @@ func Test_cpt_select_item_refresh_always()
 
   func! CompleteItemsSelect(compl, findstart, base)
     if a:findstart
-      return col('.') - 1
+      return 0
     endif
     let g:CallCount += 1
     if g:CallCount == 2
@@ -2100,6 +2100,475 @@ func Test_cpt_select_item_refresh_always()
   set complete&
   delfunc CompleteMenuWords
   delfunc CompleteItemsSelect
+endfunc
+
+" An initially empty source can gain matches without rerunning the other
+" source.  Typing still triggers that source's 'refresh:always' callback.
+func Test_complete_refresh_sources()
+  func RefreshWords(id, findstart, base)
+    if a:findstart
+      return 0
+    endif
+    call add(g:calls, [a:id, a:base])
+    call assert_false(complete_refresh(g:Source))
+    if a:id == 1
+      return g:ready ? ['axed'] : []
+    endif
+    return #{words: ['axes'], refresh: 'always'}
+  endfunc
+
+  new
+  setlocal completeopt=menuone,noselect
+  let &l:complete = "Ffunction('RefreshWords'\\,[1]),,Ffunction('RefreshWords'\\,[2])"
+  let g:Source = function('RefreshWords', [1])
+  let g:ready = 0
+  let g:calls = []
+  let g:words = []
+  inoremap <buffer> <F5> <Cmd>let g:ready = 1<Bar>
+        \ call assert_true(g:Source->complete_refresh())<Bar>
+        \ call add(g:words, map(complete_info(['matches']).matches, {_, m -> m.word}))<CR>
+  try
+    call feedkeys("ia\<C-N>\<F5>x\<F5>\<Esc>", 'xt')
+    call assert_equal([[1, 'a'], [2, 'a'], [1, 'a'], [2, 'a'], [1, 'ax']], g:calls)
+    call assert_equal([['axed', 'axes'], ['axed', 'axes']], g:words)
+    call assert_equal('ax', getline(1))
+    call assert_false(complete_refresh(g:Source))
+  finally
+    bwipe!
+    delfunc RefreshWords
+    unlet! g:Source g:ready g:calls g:words
+  endtry
+endfunc
+
+" Two empty dictionaries compare equal but bind different sources as self.
+func Test_complete_refresh_dict()
+  func RefreshDict(start, base) dict
+    if a:start
+      return 0
+    endif
+    let first = self is g:first_dict
+    call add(g:calls, first)
+    return [first ? 'alpha' : g:word]
+  endfunc
+
+  new
+  let g:first_dict = {}
+  let g:second_dict = {}
+  let &l:completefunc = "function('RefreshDict', [], g:first_dict)"
+  let &l:omnifunc = "function('RefreshDict', [], g:second_dict)"
+  setlocal complete=F,o completeopt=menuone,noselect
+  let g:calls = []
+  let g:word = 'also'
+  inoremap <buffer> <F5> <Cmd>let g:word = 'after'<Bar>
+        \ call assert_false(complete_refresh(function('RefreshDict', [], {})))<Bar>
+        \ call assert_true(complete_refresh(function('RefreshDict', [], g:second_dict)))<Bar>
+        \ let g:info = complete_info(['matches', 'selected'])<CR>
+  try
+    call feedkeys("ia\<C-N>\<F5>\<Esc>", 'xt')
+    call assert_equal([1, 0, 0], g:calls)
+    call assert_equal(['alpha', 'after'], map(g:info.matches, {_, m -> m.word}))
+    call assert_equal(-1, g:info.selected)
+    call assert_equal('a', getline(1))
+  finally
+    bwipe!
+    delfunc RefreshDict
+    unlet! g:first_dict g:second_dict g:calls g:word g:info
+  endtry
+endfunc
+
+" After :delfunction, refreshing a saved Funcref must leave the menu intact.
+func Test_complete_refresh_deleted()
+  func RefreshGone(start, base)
+    return a:start ? 0 : ['alpha']
+  endfunc
+  def g:RefreshGoneDef(start: number, base: string): any
+    return start ? 0 : ['alpha']
+  enddef
+  new
+  setlocal complete=F completeopt=menuone,noselect
+  inoremap <buffer> <F5> <Cmd>execute 'delfunc ' .. g:name<Bar>
+        \ call assert_false(complete_refresh(g:Source))<Bar>
+        \ let g:words = map(complete_info(['matches']).matches, {_, m -> m.word})<CR>
+  try
+    for g:name in ['RefreshGone', 'RefreshGoneDef']
+      let g:Source = funcref(g:name)
+      let &l:completefunc = 'funcref(g:name)'
+      let g:words = []
+      call setline(1, '')
+      call feedkeys("ia\<C-N>\<F5>\<Esc>", 'xt')
+      call assert_equal(['alpha'], g:words, g:name)
+    endfor
+  finally
+    bwipe!
+    delfunc! RefreshGone
+    delfunc! RefreshGoneDef
+    unlet! g:name g:Source g:words
+  endtry
+endfunc
+
+func s:RefreshScriptSource(findstart, base)
+  return a:findstart ? 0 : ['arrived']
+endfunc
+
+" <SID> in 'completefunc' and s: in the Funcref refer to the same function.
+func Test_complete_refresh_script_source()
+  new
+  setlocal complete=F completeopt=menuone,noselect
+  let &l:completefunc = '<SID>RefreshScriptSource'
+  inoremap <buffer> <F5> <Cmd>
+        \ call assert_true(complete_refresh(function('s:RefreshScriptSource')))<CR>
+  try
+    call feedkeys("ia\<C-N>\<F5>\<Esc>", 'xt')
+  finally
+    bwipe!
+  endtry
+endfunc
+
+def s:MenuSource(id: number): func
+  return (start, base) => g:RefreshMenu(id, start, base)
+enddef
+
+" Refreshing either closure must preserve a selection that is still available.
+func Test_complete_refresh_selection()
+  func RefreshMenu(id, findstart, base)
+    if a:findstart
+      return 0
+    endif
+    call add(g:calls, a:id)
+    return a:id == 1 ? ['alpha'] : ['also']
+  endfunc
+
+  new
+  let g:First = s:MenuSource(1)
+  let g:Second = s:MenuSource(2)
+  let &l:completefunc = 'function(g:First)'
+  let &l:omnifunc = 'function(g:Second)'
+  setlocal complete=F^3,o completeopt=menuone
+  let g:Missing = s:MenuSource(3)
+  inoremap <buffer> <F5> <Cmd>let g:before = [getline('.'), complete_info().selected]<Bar>
+        \ call assert_false(complete_refresh(g:Missing))<Bar>
+        \ call assert_true(complete_refresh(g:Source))<Bar>
+        \ let g:after = [getline('.'), complete_info().selected]<CR>
+  try
+    for id in [1, 2]
+      let g:Source = id == 1 ? g:First : g:Second
+      let g:calls = []
+      call setline(1, '')
+      call feedkeys("ia\<C-N>\<F5>\<Esc>", 'xt')
+      call assert_equal([1, 2, id], g:calls, string(id))
+      call assert_equal(['alpha', 0], g:after, string(id))
+    endfor
+
+    " Editing back to the original leader, then selecting, keeps the selection.
+    setlocal completeopt=menuone,noselect
+    call setline(1, '')
+    call feedkeys("ia\<C-N>l\<BS>\<C-N>\<F5>\<Esc>", 'xt')
+    call assert_equal(['alpha', 0], g:before)
+    call assert_equal(g:before, g:after)
+    call setline(1, '')
+    call feedkeys("ia\<C-N>\<F5>\<Esc>", 'xt')
+    call assert_equal(['a', -1], g:before)
+    call assert_equal(g:before, g:after)
+  finally
+    bwipe!
+    delfunc RefreshMenu
+    unlet! g:Source g:before g:after g:First g:Second g:Missing g:calls
+  endtry
+endfunc
+
+func Test_complete_refresh_fuzzy_text()
+  func RefreshFuzzy(start, base)
+    return a:start ? 0 : ['alpha']
+  endfunc
+  func RefreshEmpty(start, base)
+    return a:start ? 0 : []
+  endfunc
+  new
+  setlocal complete=FRefreshFuzzy,FRefreshEmpty completeopt=menuone,fuzzy
+  inoremap <buffer> <F5> <Cmd>call assert_true(complete_refresh(g:Source))<Bar>
+        \ call assert_equal('alpha', complete_info(['completed']).completed.word)<CR>
+  try
+    for g:Source in [function('RefreshFuzzy'), function('RefreshEmpty')]
+      call setline(1, '')
+      call feedkeys("iah\<C-N>\<F5>\<Esc>", 'xt')
+      call assert_equal('alpha', getline(1))
+    endfor
+  finally
+    bwipe!
+    unlet! g:Source
+    delfunc RefreshEmpty
+    delfunc RefreshFuzzy
+  endtry
+endfunc
+
+func Test_complete_refresh_enter()
+  func RefreshEnter(start, base)
+    return a:start ? 0 : ['alpha']
+  endfunc
+  new
+  setlocal complete=FRefreshEnter
+  inoremap <buffer> <F5> <Cmd>call assert_true(complete_refresh(function('RefreshEnter')))<CR>
+  try
+    for [opt, expected] in [
+          \ ['menuone,preinsert', ['a', '']],
+          \ ['menuone,noinsert', ['alpha']],
+          \ ['menu,noinsert', ['alpha', '']]]
+      let &l:completeopt = opt
+      for refresh in ['', "\<F5>"]
+        %delete _
+        call feedkeys("ia\<C-N>" .. refresh .. "\<CR>\<Esc>", 'xt')
+        call assert_equal(expected, getline(1, '$'), opt)
+      endfor
+    endfor
+  finally
+    bwipe!
+    delfunc RefreshEnter
+  endtry
+endfunc
+
+func Test_complete_refresh_edited_prefix()
+  func RefreshSuffix(start, base)
+    return a:start ? col('.') - 1 : ['two']
+  endfunc
+  func RefreshWhole(start, base)
+    return a:start ? 0 : ['fooone']
+  endfunc
+  new
+  setlocal complete=FRefreshSuffix,FRefreshWhole completeopt=menuone,noselect
+  inoremap <buffer> <F5> <Cmd>call assert_true(complete_refresh(function('RefreshSuffix')))<CR>
+  try
+    for [edit, expected] in [['', 'footwo'], ['x', 'fooxtwo']]
+      %delete _
+      call feedkeys("if\<C-N>oot\<F5>\<BS>" .. edit ..
+            \ "\<C-N>\<C-Y>\<Esc>", 'xt')
+      call assert_equal(expected, getline(1))
+      call append(1, '')
+      normal! 2G0.
+      call assert_equal(expected, getline(2))
+    endfor
+  finally
+    bwipe!
+    delfunc RefreshSuffix
+    delfunc RefreshWhole
+  endtry
+endfunc
+
+func Test_complete_refresh_source_startcol()
+  func RefreshSuffix(start, base)
+    if a:start
+      return strlen(g:prefix)
+    endif
+    call add(g:bases, a:base)
+    return [a:base .. 'ile']
+  endfunc
+  func RefreshWhole(start, base)
+    return a:start ? 0 : [a:base .. 'older']
+  endfunc
+  new
+  setlocal complete=FRefreshSuffix,FRefreshWhole completeopt=menuone
+  inoremap <buffer> <F5> <Cmd>let g:before = complete_info(['matches']).matches<Bar>
+        \ call assert_equal(g:prefix .. 'File', getline('.'))<Bar>
+        \ call assert_true(complete_refresh(function('RefreshSuffix')))<Bar>
+        \ let g:matches = complete_info(['matches']).matches<CR>
+  try
+    for g:prefix in ['my', '漢']
+      let g:bases = []
+      call setline(1, '')
+      call cursor(1, 1)
+      call feedkeys('i' .. g:prefix .. "F\<C-N>\<F5>\<C-Y>\<Esc>", 'xt')
+      call assert_equal(['F', 'F'], g:bases)
+      call assert_equal(['File', g:prefix .. 'Folder'], g:before->mapnew('v:val.word'))
+      call assert_equal(g:before, g:matches)
+      call assert_equal(g:prefix .. 'File', getline(1))
+      call append(1, '')
+      normal! 2G0.
+      call assert_equal(g:prefix .. 'File', getline(2))
+    endfor
+  finally
+    bwipe!
+    unlet! g:bases g:matches g:prefix g:before
+    delfunc RefreshSuffix
+    delfunc RefreshWhole
+  endtry
+endfunc
+
+func Test_complete_refresh_empty_base()
+  func RefreshAfterWord(start, base)
+    if a:start
+      return col('.') - 1
+    endif
+    call assert_equal('', a:base)
+    return ['tail']
+  endfunc
+  new
+  setlocal complete=FRefreshAfterWord completeopt=menuone
+  inoremap <buffer> <F5> <Cmd>call assert_true(complete_refresh(function('RefreshAfterWord')))<CR>
+  try
+    call feedkeys("ipre\<C-N>\<F5>\<C-Y>\<Esc>", 'xt')
+    call assert_equal('pretail', getline(1))
+  finally
+    bwipe!
+    delfunc RefreshAfterWord
+  endtry
+endfunc
+
+func Test_complete_refresh_duplicate_sources()
+  func RefreshShared(id, start, base)
+    if a:start
+      return 0
+    endif
+    call add(g:calls, a:id)
+    return deepcopy(g:words[a:id])
+  endfunc
+  new
+  let &l:complete = "Ffunction('RefreshShared'\\,[0]),Ffunction('RefreshShared'\\,[1])"
+  setlocal completeopt=menuone,noselect
+  let g:calls = []
+  let g:words = [[#{word: 'alpha', menu: 'A', user_data: 1}],
+        \ [#{word: 'alpha', menu: 'B', user_data: 2}, 'able']]
+  func RefreshAndCheck(id, words)
+    let g:words[a:id] = a:words
+    call assert_true(complete_refresh(function('RefreshShared', [a:id])))
+    let items = complete_info(['matches']).matches
+    return items->mapnew('[v:val.word, v:val.menu, v:val.user_data]')
+  endfunc
+  let g:original = copy(g:words)
+  let g:updated = [#{word: 'alpha', menu: 'B2', user_data: #{id: 3}}, 'able']
+  inoremap <buffer> <F5> <Cmd>let g:items = RefreshAndCheck(0, [])<CR>
+  inoremap <buffer> <F6> <Cmd>let g:items = RefreshAndCheck(1, g:updated)<CR>
+  try
+    for key in ["\<C-N>", "\<C-P>"]
+      let g:words = copy(g:original)
+      let g:calls = []
+      call setline(1, '')
+      call feedkeys('ia' .. key .. "\<F5>\<Esc>", 'xt')
+      call assert_equal([0, 1, 0], g:calls)
+      call assert_equal([['alpha', 'B', 2], ['able', '', '']], g:items)
+    endfor
+
+    " Changing B while its alpha is hidden must replace its saved copy.
+    call setline(1, '')
+    let g:words = copy(g:original)
+    let g:calls = []
+    call feedkeys("ia\<C-N>\<F6>\<F5>\<Esc>", 'xt')
+    call assert_equal([0, 1, 1, 0], g:calls)
+    call assert_equal([['alpha', 'B2', #{id: 3}], ['able', '', '']], g:items)
+
+    call setline(1, '')
+    let g:words = copy(g:original)
+    let g:updated = ['able']
+    call feedkeys("ia\<C-N>\<F6>\<F5>\<Esc>", 'xt')
+    call assert_equal([['able', '', '']], g:items)
+  finally
+    bwipe!
+    unlet! g:calls g:items g:words
+    unlet! g:original g:updated
+    delfunc RefreshAndCheck
+    delfunc RefreshShared
+  endtry
+endfunc
+
+func Test_complete_refresh_duplicate_selection()
+  func RefreshDups(start, base)
+    if a:start
+      return 0
+    endif
+    return deepcopy(g:words)
+  endfunc
+  new
+  setlocal complete=FRefreshDups completeopt=menuone
+  let first = #{word: 'alpha', dup: 1, user_data: #{id: 1}}
+  let second = #{word: 'alpha', dup: 1, user_data: #{id: 2}}
+  inoremap <buffer> <F5> <Cmd>let g:words = g:replacement<Bar>
+        \ call assert_true(complete_refresh(function('RefreshDups')))<Bar>
+        \ let g:info = complete_info(['selected', 'completed'])<CR>
+  try
+    for [g:replacement, idx] in [[[first, second], 1], [[second, first], 0], [[first], -1]]
+      call setline(1, '')
+      let g:words = [first, second]
+      call feedkeys("ia\<C-N>\<C-N>\<F5>\<Esc>", 'xt')
+      call assert_equal(idx, g:info.selected)
+      if idx >= 0
+        call assert_equal(#{id: 2}, g:info.completed.user_data)
+      endif
+      call assert_equal(idx >= 0 ? 'alpha' : 'a', getline(1))
+    endfor
+    let first = #{word: 'alpha', dup: 1, menu: 'first'}
+    let second = #{word: 'alpha', dup: 1, menu: 'second'}
+    for [g:words, g:replacement, idx] in [
+          \ [[first, second], [second, first], 0],
+          \ [[second, second], [second, second], 1],
+          \ [[first, second], [first], -1]]
+      call setline(1, '')
+      call feedkeys("ia\<C-N>\<C-N>\<F5>\<Esc>", 'xt')
+      call assert_equal(idx, g:info.selected)
+      if idx >= 0
+        call assert_equal('second', g:info.completed.menu)
+      endif
+    endfor
+  finally
+    bwipe!
+    unlet! g:words g:replacement g:info
+    delfunc RefreshDups
+  endtry
+endfunc
+
+" A callback may trigger GC while the old selected match is detached.
+" Give the callback fresh dictionaries held only by the completion engine.
+func Test_complete_refresh_garbagecollect()
+  let lines =<< trim END
+    set nocompatible
+    let v:testing = 1
+    let g:withdraw = 0
+    func RefreshOwner(start, base)
+      if a:start
+        return 0
+      endif
+      if g:withdraw
+        source XrefreshGC
+        return []
+      endif
+      return [#{word: 'alpha', user_data: #{owner: 'A'}}]
+    endfunc
+    func RefreshOther(start, base)
+      return a:start ? 0 : [#{word: 'alpha', user_data: #{owner: 'B'}},
+            \ #{word: 'also', user_data: #{owner: 'B'}}]
+    endfunc
+    set complete=FRefreshOwner,FRefreshOther completeopt=menuone
+    inoremap <F5> <Cmd>let g:withdraw = 1<Bar>
+          \ call assert_true(complete_refresh(function('RefreshOwner')))<Bar>
+          \ let g:items = complete_info(['matches']).matches<CR>
+    call feedkeys("ia\<C-N>\<F5>\<Esc>", 'xt')
+    call assert_equal([['alpha', 'B'], ['also', 'B']],
+          \ map(g:items, '[v:val.word, v:val.user_data.owner]'))
+    call writefile(v:errors, 'XrefreshResult')
+    qall!
+  END
+  call writefile(['call test_garbagecollect_now()'], 'XrefreshGC', 'D')
+  call writefile(lines, 'XrefreshTest', 'D')
+  call writefile(['Test did not finish'], 'XrefreshResult', 'D')
+  call system(GetVimCommand() .. ' -es -S XrefreshTest')
+  call assert_equal(0, v:shell_error)
+  call assert_equal([], readfile('XrefreshResult'))
+endfunc
+
+func Test_complete_refresh_builtin_partial()
+  new
+  let g:answers = {'0': ['alpha'], '1': 0}
+  let g:Source = function('get', [g:answers])
+  let &l:completefunc = 'function(g:Source)'
+  setlocal complete=F completeopt=menuone,noselect
+  inoremap <buffer> <F5> <Cmd>let g:answers['0'] = ['amber']<Bar>
+        \ call assert_false(complete_refresh(function('get', [{}])))<Bar>
+        \ call assert_true(complete_refresh(g:Source))<Bar>
+        \ let g:items = complete_info(['matches']).matches<CR>
+  try
+    call feedkeys("ia\<C-N>\<F5>\<Esc>", 'xt')
+    call assert_equal(['amber'], g:items->mapnew('v:val.word'))
+  finally
+    bwipe!
+    unlet! g:answers g:Source g:items
+  endtry
 endfunc
 
 " Test two functions together, each returning refresh:always
@@ -4451,7 +4920,7 @@ endfunc
 func Test_autocomplete_completeopt_preinsert()
   func Omni_test(findstart, base)
     if a:findstart
-      return col(".") - 1
+      return 0
     endif
     return [#{word: "fobar"}, #{word: "foobar"}]
   endfunc
@@ -4673,7 +5142,7 @@ func Test_complete_match_count()
 
   func ComplFunc(findstart, base)
     if a:findstart
-      return col(".")
+      return 0
     endif
     return ["foo1", "foo2", "foo3", "foo4"]
   endfunc
@@ -4729,7 +5198,7 @@ func Test_complete_match_count()
   let g:CallCount = 0
   func! CompleteItemsSelect(findstart, base)
     if a:findstart
-      return col('.') - 1
+      return 0
     endif
     let g:CallCount += 1
     let res = [[], ['foobar'], ['foo1', 'foo2', 'foo3'], ['foo4', 'foo5', 'foo6']]
@@ -4787,7 +5256,7 @@ func Test_complete_match_count()
 
   func! ComplFunc(findstart, base)
     if a:findstart
-      return col(".")
+      return 0
     endif
     return ["abcde", "abacr"]
   endfunc
@@ -5641,7 +6110,7 @@ func Test_autocomplete_trigger()
   " Test 8: Ctrl_W / Ctrl_U (delete word/line) should restart autocompletion
   func! TestComplete(findstart, base)
     if a:findstart
-      return col('.') - 1
+      return match(strpart(getline('.'), 0, col('.') - 1), '\k*$')
     endif
     return ['fooze', 'faberge']
   endfunc
@@ -5677,7 +6146,7 @@ func Test_autocomplete_timer()
   let g:CallCount = 0
   func! TestComplete(delay, check, refresh, findstart, base)
     if a:findstart
-      return col('.') - 1
+      return 0
     else
       let g:CallCount += 1
       if a:delay
@@ -6157,9 +6626,9 @@ func Test_autocomplete_longest()
   " Complete non-keyword
   func Omni(findstart, base)
     if a:findstart
-        return 5
+      return match(strpart(getline('.'), 0, col('.') - 1), '\k*$')
     else
-	return ['xyz:']
+      return ['xyz:']
     endif
   endfunc
   set omnifunc=Omni
@@ -6455,7 +6924,7 @@ func Test_autocomplete_preinsert_null_leader()
   " shown in the PUM and preinserted.
   func NonPrefixOmni(findstart, base)
     if a:findstart
-      return col(".") - 1
+      return 0
     endif
     " Return "key" (doesn't start with 'y') and "yellow" (starts with 'y').
     " Simulates what a fuzzy omnifunc returns (e.g. vimcomplete#Complete with

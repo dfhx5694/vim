@@ -830,6 +830,15 @@ def Test_complete_info()
   assert_equal({'mode': '', 'items': []}, complete_info(['mode', 'items']))
 enddef
 
+def Test_complete_refresh()
+  v9.CheckSourceDefAndScriptFailure(['complete_refresh(123)'],
+      ['E1013: Argument 1: type mismatch, expected func(...): any but got number',
+       'E718: Funcref required'])
+  v9.CheckDefExecFailure(['var x: any = 123', 'complete_refresh(x)'],
+      'E1013: Argument 1: type mismatch, expected func(...): any but got number')
+  assert_false(complete_refresh(null_function))
+enddef
+
 def Test_confirm()
   if !has('dialog_con') && !has('dialog_gui')
     CheckFeature dialog_con

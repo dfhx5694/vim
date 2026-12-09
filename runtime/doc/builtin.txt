@@ -1,4 +1,4 @@
-*builtin.txt*	For Vim version 9.2.  Last change: 2026 Dec 03
+*builtin.txt*	For Vim version 9.2.  Last change: 2026 Dec 10
 
 
 		  VIM REFERENCE MANUAL	  by Bram Moolenaar
@@ -143,6 +143,7 @@ complete({startcol}, {matches}) none	set Insert mode completion
 complete_add({expr})		Number	add completion match
 complete_check()		Number	check for key typed during completion
 complete_info([{what}])		Dict	get current completion information
+complete_refresh({source})	Bool	refresh matches from a completion source
 confirm({msg} [, {choices} [, {default} [, {type}]]])
 				Number	number of choice picked by user
 copy({expr})			any	make a shallow copy of {expr}
@@ -2152,6 +2153,37 @@ complete_info([{what}])					*complete_info()*
 			GetItems()->complete_info()
 <
 		Return type: dict<any>
+
+
+complete_refresh({source})				*complete_refresh()*
+		Refresh the first 'complete' source matching the Funcref or
+		Partial {source}.  Its matches are replaced, even when it
+		previously returned an empty List.  Other sources keep their
+		matches, including words also supplied by {source}.  A selected
+		item is kept if it is still available.  For items with the
+		same word, distinct "user_data" values identify the items
+		across refreshes.
+
+		A Partial's function and bindings must match.  This also
+		applies to Partials of builtin functions.  For a closure, use
+		the same closure instance.
+
+		The callback receives the currently typed text from its own
+		findstart column to the cursor as its base.  Each call requests
+		one refresh.  The callback's "refresh" item controls subsequent
+		refreshes when the user types, see |complete-functions|.
+
+		Returns |TRUE| after refreshing the source in the current
+		Insert mode completion, or |FALSE| if unavailable or busy.
+		Call before changing 'complete', 'completefunc', or
+		'omnifunc' in the current completion.
+		For example, when asynchronous results arrive: >
+			call complete_refresh(function('MySource'))
+<
+		Can also be used as a |method|: >
+			function('MySource')->complete_refresh()
+<
+		Return type: |vim9-boolean|
 
 
 confirm({msg} [, {choices} [, {default} [, {type}]]])	*confirm()*

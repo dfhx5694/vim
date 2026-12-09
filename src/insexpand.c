@@ -99,7 +99,8 @@ struct compl_S
     compl_T	*cp_next;
     compl_T	*cp_prev;
     compl_T	*cp_match_next;		// matched next compl_T
-    string_T	cp_str;			// matched text
+    string_T	cp_str;			// word supplied by the source
+    int		cp_ins_offset;		// bytes to skip, or space before the word
     char_u	*(cp_text[CPT_COUNT]);	// text for the menu
 #ifdef FEAT_EVAL
     typval_T	cp_user_data;
@@ -108,6 +109,7 @@ struct compl_S
 					// cp_flags has CP_FREE_FNAME
     int		cp_flags;		// CP_ values
     int		cp_number;		// sequence number
+    int		cp_source_order;	// collection order within its source
     int		cp_order;		// list position when first scored
     int		cp_score;		// fuzzy match score or proximity score
     int		cp_in_match_array;	// collected by compl_match_array
@@ -136,6 +138,9 @@ static compl_T    *compl_first_match = NULL;
 static compl_T    *compl_curr_match = NULL;
 static compl_T    *compl_shown_match = NULL;
 static compl_T    *compl_old_match = NULL;
+#ifdef FEAT_COMPL_FUNC
+static compl_T    *compl_refresh_match = NULL;  // retained across the callback
+#endif
 
 // Hashtab with the strings of the matches in the list above, except the
 // original-text entries.  Each entry owns a copy of the string and counts
@@ -144,6 +149,8 @@ static compl_T    *compl_old_match = NULL;
 typedef struct
 {
     int	    cse_count;	// number of matches with this string
+    int	    cse_source;	// first source, or -1 once several have contributed
+    int	    cse_last_hidden;	// last source that saved a suppressed copy
     char_u  cse_str[1];	// the string, actually longer
 } complstr_T;
 
@@ -157,7 +164,7 @@ static hashtab_T  compl_strings_ht;
  * "hash" is the hash of "str" when it is not zero.
  */
     static void
-compl_strings_add(char_u *str, size_t len, hash_T hash)
+compl_strings_add(char_u *str, size_t len, hash_T hash, int source)
 {
     hashitem_T	*hi;
     complstr_T	*entry;
@@ -175,13 +182,20 @@ compl_strings_add(char_u *str, size_t len, hash_T hash)
 	    // added later is not recognized as a duplicate.
 	    return;
 	entry->cse_count = 1;
+	entry->cse_source = source;
+	entry->cse_last_hidden = -1;
 	vim_strncpy(entry->cse_str, str, len);
 	if (hash_add_item(&compl_strings_ht, hi, entry->cse_str, hash)
 								      == FAIL)
 	    vim_free(entry);
     }
     else
-	++HI2CSE(hi)->cse_count;
+    {
+	entry = HI2CSE(hi);
+	++entry->cse_count;
+	if (entry->cse_source != source)
+	    entry->cse_source = -1;
+    }
 }
 
 // list used to store the compl_T which have the max score
@@ -301,6 +315,9 @@ static int	  *compl_fuzzy_scores;
 // Define the structure for completion source (in 'cpt' option) information
 typedef struct cpt_source_T
 {
+    compl_T *cs_hidden;	    // cross-source duplicates in collection order
+    compl_T *cs_hidden_tail;
+    int	cs_next_order;
     int	cs_refresh_always;  // Whether 'refresh:always' is set for func
     int	cs_startcol;	    // Start column returned by func
     int	cs_max_matches;	    // Max items to display from this source
@@ -327,6 +344,7 @@ static void ins_compl_free(void);
 static int  ins_compl_need_restart(void);
 static void ins_compl_new_leader(void);
 static int  get_compl_len(void);
+static size_t ins_compl_leader_len(void);
 static void ins_compl_restart(void);
 static void ins_compl_set_original_text(char_u *str, size_t len);
 static void ins_compl_fixRedoBufForLeader(char_u *ptr_arg);
@@ -334,7 +352,7 @@ static void ins_compl_fixRedoBufForLeader(char_u *ptr_arg);
 static void ins_compl_add_list(list_T *list);
 static void ins_compl_add_dict(dict_T *dict);
 static int get_userdefined_compl_info(colnr_T curs_col, callback_T *cb, int *startcol);
-static void get_cpt_func_completion_matches(callback_T *cb);
+static void get_cpt_func_completion_matches(callback_T *cb, char_u *base);
 static callback_T *get_callback_if_cpt_func(char_u *p, int idx);
 static void fill_complete_info_dict(dict_T *di, compl_T *match, int add_match);
 #endif
@@ -345,7 +363,7 @@ static void cpt_compl_refresh(void);
 static int  ins_compl_key2dir(int c);
 static int  ins_compl_pum_key(int c);
 static int  ins_compl_key2count(int c);
-static void show_pum(int prev_w_wrow, int prev_w_leftcol);
+static void show_pum(int prev_w_wrow, int prev_w_leftcol, int keep_selection);
 static unsigned  quote_meta(char_u *dest, char_u *str, int len);
 static int ins_compl_has_multiple(void);
 static void ins_compl_expand_multiple(char_u *str);
@@ -972,6 +990,7 @@ ins_compl_add(
     int		dir = (cdir == 0 ? compl_direction : cdir);
     int		flags = flags_arg;
     int		inserted = FALSE;
+    complstr_T	*duplicate = NULL;
     char_u	*new_str = NULL;
     hash_T	str_hash = 0;	    // hash of the match string, when not 0
 
@@ -984,7 +1003,7 @@ ins_compl_add(
     if (len < 0)
 	len = (int)STRLEN(str);
 
-    // If the same match is already present, don't add it.
+    // Display ordinary duplicates only once.
     if (compl_first_match != NULL && !adup && compl_strings_ht.ht_used > 0)
     {
 	// The key must be NUL terminated.
@@ -1028,13 +1047,22 @@ ins_compl_add(
 		    match = match->cp_next;
 		} while (match != NULL && !is_first_match(match));
 	    }
-	    vim_free(new_str);
-	    return NOTDONE;
+	    duplicate = HI2CSE(hi);
+	    int owner = duplicate->cse_source;
+	    if (cpt_sources_index < 0 || owner == cpt_sources_index
+		    || duplicate->cse_last_hidden == cpt_sources_index
+		    || (owner >= 0 && cpt_sources_array[owner].cs_flag != 'F'
+				   && cpt_sources_array[owner].cs_flag != 'o'))
+	    {
+		vim_free(new_str);
+		return NOTDONE;
+	    }
 	}
     }
 
     // Remove any popup menu before changing the list of matches.
-    ins_compl_del_pum();
+    if (duplicate == NULL)
+	ins_compl_del_pum();
 
     // Allocate a new match structure.
     // Copy the values to the new match structure.
@@ -1046,7 +1074,30 @@ ins_compl_add(
     }
     match->cp_number = flags & CP_ORIGINAL_TEXT ? 0 : -1;
     match->cp_order = -1;
-    if (new_str == NULL && (new_str = vim_strnsave(str, len)) == NULL)
+    // Keep both views of the word in one allocation.  Reserve space for the
+    // current leader when the source starts after the shared column.  An
+    // earlier start includes bytes already in front of the insertion column.
+    if (cpt_sources_index >= 0)
+    {
+	int start = cpt_sources_array[cpt_sources_index].cs_startcol;
+	if (start >= 0 && compl_col - start <= len)
+	    match->cp_ins_offset = compl_col - start;
+    }
+    if (match->cp_ins_offset < 0)
+    {
+	size_t prefix = (size_t)-match->cp_ins_offset;
+	vim_free(new_str);
+	new_str = alloc(prefix + (size_t)len + 1);
+	if (new_str != NULL)
+	{
+	    new_str += prefix;
+	    mch_memmove(new_str, str, (size_t)len);
+	    new_str[len] = NUL;
+	}
+    }
+    else if (new_str == NULL)
+	new_str = vim_strnsave(str, len);
+    if (new_str == NULL)
     {
 	vim_free(match);
 	return FAIL;
@@ -1058,7 +1109,7 @@ ins_compl_add(
     // - compl_curr_match->cp_fname if it is a string equal to fname.
     // - a copy of fname, CP_FREE_FNAME is set to free later THE allocated mem.
     // - NULL otherwise.	--Acevedo
-    if (fname != NULL
+    if (fname != NULL && duplicate == NULL
 	    && compl_curr_match != NULL
 	    && compl_curr_match->cp_fname != NULL
 	    && STRCMP(fname, compl_curr_match->cp_fname) == 0)
@@ -1088,6 +1139,29 @@ ins_compl_add(
     if (user_data != NULL)
 	match->cp_user_data = *user_data;
 #endif
+
+    if (cpt_sources_index >= 0)
+    {
+	cpt_source_T *src = &cpt_sources_array[cpt_sources_index];
+
+	match->cp_source_order = src->cs_next_order++;
+	if (duplicate != NULL)
+	{
+	    // Keep the full item: another source may withdraw the visible
+	    // copy, whose menu text and user_data can be different.
+	    if (src->cs_hidden_tail == NULL)
+		src->cs_hidden = match;
+	    else
+		src->cs_hidden_tail->cp_next = match;
+	    src->cs_hidden_tail = match;
+	    duplicate->cse_last_hidden = cpt_sources_index;
+#ifdef FEAT_EVAL
+	    if (user_data != NULL)
+		user_data->v_type = VAR_UNKNOWN;  // ownership moved to match
+#endif
+	    return NOTDONE;
+	}
+    }
 
     // Link the new match structure after (FORWARD) or before (BACKWARD) the
     // current match in the list of matches .
@@ -1142,8 +1216,8 @@ ins_compl_add(
     compl_curr_match = match;
 
     if (!match_at_original_text(match))
-	compl_strings_add(match->cp_str.string, match->cp_str.length,
-								    str_hash);
+	compl_strings_add(match->cp_str.string, match->cp_str.length, str_hash,
+							    cpt_sources_index);
 
     // Find the longest common string if still doing that.
     if (compl_get_longest && (flags & CP_ORIGINAL_TEXT) == 0 && !cot_fuzzy()
@@ -1153,22 +1227,38 @@ ins_compl_add(
     return OK;
 }
 
-/*
- * Return how many bytes of "match" are already in front of compl_col.
- */
+// Count leader bytes before a source's start column.  After edits, that
+// column may be beyond the leader or inside a multibyte character.
     static size_t
-ins_compl_skip(compl_T *match)
+compl_leader_prefix_len(size_t maxlen)
 {
-    int	    startcol;
-    size_t  skip;
+    size_t len = ins_compl_leader_len();
 
-    if (cpt_sources_array == NULL || match->cp_cpt_source_idx < 0)
-	return 0;
-    startcol = cpt_sources_array[match->cp_cpt_source_idx].cs_startcol;
-    if (startcol < 0 || startcol >= (int)compl_col)
-	return 0;
-    skip = (size_t)((int)compl_col - startcol);
-    return skip <= match->cp_str.length ? skip : 0;
+    if (maxlen >= len)
+	return len;
+    char_u *leader = ins_compl_leader();
+    return maxlen - (*mb_head_off)(leader, leader + maxlen);
+}
+
+// Text relative to the shared completion column, used for insertion and redo.
+    static string_T
+compl_insert_text(compl_T *match)
+{
+    string_T text = match->cp_str;
+    int offset = match->cp_ins_offset;
+
+    if (offset < 0)
+    {
+	// Fill the reserved space with the leader as it is now.  The user may
+	// have changed the text before this source's start since collection.
+	size_t prefix = compl_leader_prefix_len((size_t)-offset);
+	offset = -(int)prefix;
+	if (prefix > 0)
+	    mch_memmove(text.string + offset, ins_compl_leader(), prefix);
+    }
+    text.string += offset;
+    text.length -= offset;
+    return text;
 }
 
 /*
@@ -1202,6 +1292,11 @@ ins_compl_equal_sc(compl_T *match, char_u *str, int len)
     if ((int)match->cp_str.length < len)
 	return FALSE;
 
+    int offset = match->cp_ins_offset;
+    if (offset < 0)
+	offset = -(int)compl_leader_prefix_len((size_t)-offset);
+    typed += offset;
+    longest_end += offset;
     for (int i = 0; i < len; ++i)
     {
 	if (i >= typed && i < longest_end
@@ -1306,15 +1401,16 @@ ins_compl_longest_match(compl_T *match)
     char_u	*p, *s;
     int		c1, c2;
     int		had_match;
+    string_T	text = compl_insert_text(match);
 
     if (compl_leader.string == NULL)
     {
 	// First match, use it as a whole.
-	compl_leader.string = vim_strnsave(match->cp_str.string, match->cp_str.length);
+	compl_leader.string = vim_strnsave(text.string, text.length);
 	if (compl_leader.string == NULL)
 	    return;
 
-	compl_leader.length = match->cp_str.length;
+	compl_leader.length = text.length;
 	had_match = (curwin->w_cursor.col > compl_col);
 	ins_compl_longest_insert(compl_leader.string);
 
@@ -1329,7 +1425,7 @@ ins_compl_longest_match(compl_T *match)
 
     // Reduce the text if this match differs from compl_leader.
     p = compl_leader.string;
-    s = match->cp_str.string;
+    s = text.string;
     while (*p != NUL)
     {
 	if (has_mbyte)
@@ -1443,7 +1539,7 @@ ins_compl_has_shown_match(void)
     int
 ins_compl_long_shown_match(void)
 {
-    return (int)compl_shown_match->cp_str.length
+    return (int)compl_insert_text(compl_shown_match).length
 					    > curwin->w_cursor.col - compl_col;
 }
 
@@ -1647,8 +1743,8 @@ prepend_startcol_text(string_T *dest, string_T *src, int startcol)
 
 /*
  * Returns the completion leader string adjusted for a specific source's
- * startcol. If the source's startcol is before compl_col, prepends text from
- * the buffer line to the original compl_leader.
+ * startcol.  Include preceding buffer text for an earlier start, or use
+ * only the suffix of the typed leader for a later start.
  */
     static string_T *
 get_leader_for_startcol(compl_T *match, int cached)
@@ -1669,11 +1765,22 @@ get_leader_for_startcol(compl_T *match, int cached)
 	goto theend;
     int	startcol = cpt_sources_array[cpt_idx].cs_startcol;
 
+    if (startcol > compl_col)
+    {
+	static string_T suffix;
+	size_t len = ins_compl_leader_len();
+	size_t offset = compl_leader_prefix_len((size_t)(startcol - compl_col));
+
+	suffix.string = ins_compl_leader() + offset;
+	suffix.length = len - offset;
+	return &suffix;
+    }
+
     if (compl_leader.string == NULL)
     {
 	// When leader is not set (e.g. 'autocomplete' first fires before
 	// compl_leader is initialised), fall back to compl_orig_text for
-	// matches starting at or after compl_col.  Matches starting before
+	// matches starting at compl_col.  Matches starting before
 	// compl_col carry pre-compl_col text and must not be compared with
 	// compl_orig_text, so return &compl_leader (NULL string) to signal
 	// "pass through" (no prefix filter).
@@ -1741,8 +1848,10 @@ set_fuzzy_score(void)
 	    compl->cp_order = next;
 	next = MAX(next, compl->cp_order + 1);
 
-	if (use_leader)
+	if (use_leader || compl->cp_ins_offset < 0)
 	    pattern = get_leader_for_startcol(compl, TRUE)->string;
+	else
+	    pattern = compl_orig_text.string;
 
 	compl->cp_score = fuzzy_match_str(compl->cp_str.string, pattern);
 	compl = compl->cp_next;
@@ -1808,9 +1917,10 @@ get_user_highlight_attr(int hl_id)
  * should be selected.
  */
     static int
-ins_compl_build_pum(void)
+ins_compl_build_pum(int keep_selection)
 {
     compl_T     *compl;
+    compl_T     *selected = compl_shown_match;
     compl_T     *shown_compl = NULL;
     int		did_find_shown_match = FALSE;
     int		shown_match_ok = FALSE;
@@ -1834,7 +1944,7 @@ ins_compl_build_pum(void)
     if (match_at_original_text(compl_shown_match))
 	shown_match_ok = TRUE;
 
-    if (compl_leader.string != NULL
+    if (!keep_selection && compl_leader.string != NULL
 	    && STRCMP(compl_leader.string, compl_orig_text.string) == 0
 	    && shown_match_ok == FALSE)
 	compl_shown_match = compl_no_select ? compl_first_match
@@ -1942,6 +2052,13 @@ ins_compl_build_pum(void)
 
     vim_free(match_count);
 
+    if (keep_selection && !selected->cp_in_match_array)
+    {
+	compl_shown_match = find_original_text_match();
+	shown_match_ok = TRUE;
+	cur = -1;
+    }
+
     if (compl_match_arraysize == 0)
 	return -1;
 
@@ -1986,8 +2103,8 @@ ins_compl_build_pum(void)
  * Show the popup menu for the list of matches.
  * Also adjusts "compl_shown_match" to an entry that is actually displayed.
  */
-    void
-ins_compl_show_pum(void)
+    static void
+ins_compl_display_pum(int keep_selection)
 {
     int		i;
     int		cur = -1;
@@ -2002,7 +2119,7 @@ ins_compl_show_pum(void)
 
     if (compl_match_array == NULL)
 	// Need to build the popup menu list.
-	cur = ins_compl_build_pum();
+	cur = ins_compl_build_pum(keep_selection);
     else
     {
 	// popup menu already exists, only need to find the current item.
@@ -2053,6 +2170,12 @@ ins_compl_show_pum(void)
     if (has_completechanged())
 	trigger_complete_changed_event(cur);
 #endif
+}
+
+    void
+ins_compl_show_pum(void)
+{
+    ins_compl_display_pum(FALSE);
 }
 
 #define DICT_FIRST	(1)	// use just first element in "dict"
@@ -2405,32 +2528,29 @@ find_line_end(char_u *ptr)
     return s;
 }
 
-/*
- * Free a completion item in the list
- */
+#ifdef FEAT_COMPL_FUNC
+// Uncount the visible word before replacing this source's matches.
+    static void
+unregister_compl_match(compl_T *match)
+{
+    hashitem_T *hi = hash_find(&compl_strings_ht, match->cp_str.string);
+    if (!HASHITEM_EMPTY(hi))
+    {
+	complstr_T *entry = HI2CSE(hi);
+	if (--entry->cse_count == 0)
+	{
+	    hash_remove(&compl_strings_ht, hi, "completion match");
+	    vim_free(entry);
+	}
+    }
+}
+#endif
+
     static void
 ins_compl_item_free(compl_T *match)
 {
-    // Uncount the match string in the duplicate-check hashtab; the entry is
-    // only removed with its last match.  The hashtab is empty when it was
-    // already cleared as a whole by ins_compl_free().
-    if (compl_strings_ht.ht_used > 0 && match->cp_str.string != NULL
-					   && !match_at_original_text(match))
-    {
-	hashitem_T *hi = hash_find(&compl_strings_ht, match->cp_str.string);
-
-	if (!HASHITEM_EMPTY(hi))
-	{
-	    complstr_T *entry = HI2CSE(hi);
-
-	    if (--entry->cse_count <= 0)
-	    {
-		hash_remove(&compl_strings_ht, hi, "completion match");
-		vim_free(entry);
-	    }
-	}
-    }
-    VIM_CLEAR_STRING(match->cp_str);
+    // The allocation starts at the earlier of the two completion columns.
+    vim_free(match->cp_str.string + MIN(0, match->cp_ins_offset));
     // several entries may use the same fname, free it just once.
     if (match->cp_flags & CP_FREE_FNAME)
 	vim_free(match->cp_fname);
@@ -2776,7 +2896,7 @@ ins_compl_new_leader(void)
     // 'autocompletedelay' the menu is already visible here, so update it
     // immediately rather than re-arming the delay, like a zero delay does.
     if (!compl_interrupted)
-	show_pum(save_w_wrow, save_w_leftcol);
+	show_pum(save_w_wrow, save_w_leftcol, FALSE);
 
     // Don't let Enter select the original text when there is no popup menu.
     if (compl_match_array == NULL)
@@ -2907,8 +3027,9 @@ ins_compl_addfrommatch(void)
     int		len = (int)curwin->w_cursor.col - (int)compl_col;
     int		c;
 
-    p = compl_shown_match->cp_str.string;
-    if ((int)compl_shown_match->cp_str.length <= len)   // the match is too short
+    string_T text = compl_insert_text(compl_shown_match);
+    p = text.string;
+    if ((int)text.length <= len)   // the match is too short
     {
 	size_t	plen;
 	compl_T	*cp;
@@ -2923,12 +3044,13 @@ ins_compl_addfrommatch(void)
 	for (cp = compl_shown_match->cp_next; cp != NULL
 		&& !is_first_match(cp); cp = cp->cp_next)
 	{
-	    if (compl_leader.string == NULL
-		    || ins_compl_equal(cp, compl_leader.string,
-			(int)compl_leader.length))
+	    string_T *leader = get_leader_for_startcol(cp, FALSE);
+	    if (leader->string == NULL
+		    || ins_compl_equal(cp, leader->string, (int)leader->length))
 	    {
-		p = cp->cp_str.string;
-		plen = cp->cp_str.length;
+		text = compl_insert_text(cp);
+		p = text.string;
+		plen = text.length;
 		break;
 	    }
 	}
@@ -3131,8 +3253,7 @@ ins_compl_stop(int c, int prev_mode, int retval)
 	// When using the longest match, edited the match or used
 	// CTRL-E then don't use the current match.
 	if (compl_curr_match != NULL && compl_used_match && c != Ctrl_E)
-	    ptr = compl_curr_match->cp_str.string
-					   + ins_compl_skip(compl_curr_match);
+	    ptr = compl_insert_text(compl_curr_match).string;
 	ins_compl_fixRedoBufForLeader(ptr);
     }
 
@@ -3787,13 +3908,27 @@ set_ref_in_cpt_callbacks(callback_T *callbacks, int count, int copyID)
 }
 
 /*
- * Mark the global 'completefunc' 'omnifunc' and 'thesaurusfunc' callbacks with
- * "copyID" so that they are not garbage collected.
+ * Mark completion callbacks and the user_data owned by completion matches.
  */
     int
 set_ref_in_insexpand_funcs(int copyID)
 {
     int abort = set_ref_in_callback(&cfu_cb, copyID);
+    if (compl_refresh_match != NULL)
+	abort = abort || set_ref_in_item(&compl_refresh_match->cp_user_data,
+						 copyID, NULL, NULL, NULL);
+    for (int i = 0; i < cpt_sources_count && !abort; ++i)
+	for (compl_T *m = cpt_sources_array[i].cs_hidden;
+					m != NULL && !abort; m = m->cp_next)
+	    abort = set_ref_in_item(&m->cp_user_data, copyID, NULL, NULL, NULL);
+    compl_T *m = compl_first_match;
+    while (m != NULL && !abort)
+    {
+	abort = set_ref_in_item(&m->cp_user_data, copyID, NULL, NULL, NULL);
+	m = m->cp_next;
+	if (is_first_match(m))
+	    break;
+    }
     abort = abort || set_ref_in_callback(&ofu_cb, copyID);
     abort = abort || set_ref_in_callback(&tsrfu_cb, copyID);
     abort = abort || set_ref_in_cpt_callbacks(cpt_cb, cpt_cb_count, copyID);
@@ -4121,7 +4256,7 @@ set_completion(colnr_T startcol, list_T *list)
 
     // Lazily show the popup menu, unless we got interrupted.
     if (!compl_interrupted)
-	show_pum(save_w_wrow, save_w_leftcol);
+	show_pum(save_w_wrow, save_w_leftcol, FALSE);
     may_trigger_modechanged();
     out_flush();
 }
@@ -4373,9 +4508,6 @@ get_complete_info(list_T *what_list, dict_T *retdict)
 	    if (ret == FAIL)
 		list_unref(li);
 	}
-	if (ret == OK && what_flag & CI_WHAT_SELECTED)
-	    if (compl_curr_match != NULL && compl_curr_match->cp_number == -1)
-		ins_compl_update_sequence_numbers();
 	if (ret == OK && compl_first_match != NULL)
 	{
 	    int list_idx = 0;
@@ -4398,8 +4530,7 @@ get_complete_info(list_T *what_list, dict_T *retdict)
 			}
 			fill_complete_info_dict(di, match, has_matches && has_items);
 		    }
-		    if (compl_curr_match != NULL
-			    && compl_curr_match->cp_number == match->cp_number)
+		    if (compl_curr_match == match)
 			selected_idx = list_idx;
 		    if (!has_matches || match->cp_in_match_array)
 			list_idx++;
@@ -4793,7 +4924,7 @@ fuzzy_longest_match(void)
 	// no more candidates insert the match str
 	if (!more_candidates)
 	{
-	    ins_compl_longest_insert(compl->cp_str.string);
+	    ins_compl_longest_insert(compl_insert_text(compl).string);
 	    compl_num_bests = 0;
 	}
 	compl_num_bests = 0;
@@ -4812,12 +4943,13 @@ fuzzy_longest_match(void)
 	i++;
     }
 
-    prefix = compl_best_matches[0]->cp_str.string;
-    prefix_len = (int)compl_best_matches[0]->cp_str.length;
+    string_T first = compl_insert_text(compl_best_matches[0]);
+    prefix = first.string;
+    prefix_len = (int)first.length;
 
     for (i = 1; i < compl_num_bests; i++)
     {
-	match_str = compl_best_matches[i]->cp_str.string;
+	match_str = compl_insert_text(compl_best_matches[i]).string;
 	prefix_ptr = prefix;
 	match_ptr = match_str;
 	j = 0;
@@ -5341,7 +5473,7 @@ get_callback_if_cpt_func(char_u *p, int idx)
 
     if (*p == 'F')
     {
-	if (*++p != ',' && *p != NUL)
+	if (*++p != ',' && *p != NUL && *p != '^')
 	{
 	    // 'F{func}' case
 	    if (curbuf->b_p_cpt_cb == NULL
@@ -5519,7 +5651,7 @@ get_next_completion_match(int type, ins_compl_next_state_T *st, pos_T *ini)
 #ifdef FEAT_COMPL_FUNC
 	case CTRL_X_FUNCTION:
 	    if (ctrl_x_mode_normal())  // Invoked by a func in 'cpt' option
-		get_cpt_func_completion_matches(st->func_cb);
+		get_cpt_func_completion_matches(st->func_cb, NULL);
 	    else
 		expand_by_function(type, compl_pattern.string, NULL);
 	    break;
@@ -6077,17 +6209,18 @@ find_common_prefix(size_t *prefix_len, int curbuf_only)
 			|| (cur_source != -1
 			    && cpt_sources_array[cur_source].cs_flag == '.')))
 	    {
+		string_T text = compl_insert_text(compl);
 		if (first == NULL && STRNCMP(ins_compl_leader(),
-			    compl->cp_str.string, ins_compl_leader_len()) == 0)
+				      text.string, ins_compl_leader_len()) == 0)
 		{
-		    first = compl->cp_str.string;
-		    len = (int)STRLEN(first);
+		    first = text.string;
+		    len = (int)text.length;
 		}
 		else if (first != NULL)
 		{
 		    int j = 0;  // count in bytes
 		    char_u *s1 = first;
-		    char_u *s2 = compl->cp_str.string;
+		    char_u *s2 = text.string;
 
 		    while (j < len && *s1 != NUL && *s2 != NUL)
 		    {
@@ -6147,8 +6280,9 @@ ins_compl_insert(int move_cursor, int insert_prefix)
 {
     int		compl_len = get_compl_len();
     int		preinsert = ins_compl_has_preinsert();
-    char_u	*cp_str = compl_shown_match->cp_str.string;
-    size_t	cp_str_len = compl_shown_match->cp_str.length;
+    string_T	text = compl_insert_text(compl_shown_match);
+    char_u	*cp_str = text.string;
+    size_t	cp_str_len = text.length;
     size_t	leader_len = ins_compl_leader_len();
     char_u	*has_multiple = vim_strchr(cp_str, '\n');
 
@@ -6160,21 +6294,11 @@ ins_compl_insert(int move_cursor, int insert_prefix)
 	    cp_str = find_common_prefix(&cp_str_len, TRUE);
 	    if (cp_str == NULL)
 	    {
-		cp_str = compl_shown_match->cp_str.string;
-		cp_str_len = compl_shown_match->cp_str.length;
+		cp_str = text.string;
+		cp_str_len = text.length;
 	    }
 	}
     }
-    // Since completion sources may provide matches with varying start
-    // positions, insert only the portion of the match that corresponds to the
-    // intended replacement range.
-    else
-    {
-	size_t skip = ins_compl_skip(compl_shown_match);
-	cp_str_len -= skip;
-	cp_str += skip;
-    }
-
     // Make sure we don't go over the end of the string, this can happen with
     // illegal bytes.
     if (compl_len < (int)cp_str_len)
@@ -6967,9 +7091,13 @@ set_compl_globals(
 		    startcol);
 	else
 	{
-	    cpt_compl_pattern.string = vim_strnsave(compl_orig_text.string,
-		    compl_orig_text.length);
-	    cpt_compl_pattern.length = compl_orig_text.length;
+	    size_t off = MIN((size_t)(startcol - compl_col),
+						       compl_orig_text.length);
+	    cpt_compl_pattern.length = compl_orig_text.length - off;
+	    cpt_compl_pattern.string = vim_strnsave(compl_orig_text.string + off,
+						    cpt_compl_pattern.length);
+	    if (cpt_compl_pattern.string == NULL)
+		return FAIL;
 	}
     }
     else
@@ -7560,7 +7688,7 @@ ins_complete(int c, int enable_pum)
 
     // Show the popup menu, unless we got interrupted.
     if (enable_pum && !compl_interrupted)
-	show_pum(save_w_wrow, save_w_leftcol);
+	show_pum(save_w_wrow, save_w_leftcol, FALSE);
 
     compl_was_interrupted = compl_interrupted;
     compl_interrupted = FALSE;
@@ -7665,7 +7793,7 @@ ins_compl_autocomplete_elapsed(void)
  * Remove (if needed) and show the popup menu
  */
     static void
-show_pum(int prev_w_wrow, int prev_w_leftcol)
+show_pum(int prev_w_wrow, int prev_w_leftcol, int keep_selection)
 {
     // RedrawingDisabled may be set when invoked through complete().
     int save_RedrawingDisabled = RedrawingDisabled;
@@ -7677,7 +7805,7 @@ show_pum(int prev_w_wrow, int prev_w_leftcol)
     if (prev_w_wrow != curwin->w_wrow || prev_w_leftcol != curwin->w_leftcol)
 	ins_compl_del_pum();
 
-    ins_compl_show_pum();
+    ins_compl_display_pum(keep_selection);
     setcursor();
 
     RedrawingDisabled = save_RedrawingDisabled;
@@ -7771,12 +7899,36 @@ spell_back_to_badword(void)
 }
 #endif
 
+// Hidden copies do not count in the visible-word hashtable.
+    static void
+clear_hidden_matches(int idx)
+{
+    cpt_source_T *src = &cpt_sources_array[idx];
+    compl_T *next;
+
+    for (compl_T *m = src->cs_hidden; m != NULL; m = next)
+    {
+	next = m->cp_next;
+	if (compl_strings_ht.ht_used > 0)
+	{
+	    hashitem_T *hi = hash_find(&compl_strings_ht, m->cp_str.string);
+	    if (!HASHITEM_EMPTY(hi) && HI2CSE(hi)->cse_last_hidden == idx)
+		HI2CSE(hi)->cse_last_hidden = -1;
+	}
+	ins_compl_item_free(m);
+    }
+    src->cs_hidden = src->cs_hidden_tail = NULL;
+    src->cs_next_order = 0;
+}
+
 /*
  * Reset the info associated with completion sources.
  */
     static void
 cpt_sources_clear(void)
 {
+    for (int i = 0; i < cpt_sources_count; ++i)
+	clear_hidden_matches(i);
     VIM_CLEAR(cpt_sources_array);
     cpt_sources_index = -1;
     cpt_sources_count = 0;
@@ -7862,11 +8014,10 @@ ins_compl_make_linear(void)
  */
 #ifdef FEAT_COMPL_FUNC
     static void
-remove_old_matches(void)
+remove_old_matches(int forward)
 {
     compl_T *current;
     int	    shown_match_removed = FALSE;
-    int	    forward = (compl_first_match->cp_cpt_source_idx < 0);
 
     if (cpt_sources_index < 0)
 	return;
@@ -7894,12 +8045,18 @@ remove_old_matches(void)
 	    }
 	    else if (to_delete->cp_next == NULL) // node to remove is at tail
 		to_delete->cp_prev->cp_next = NULL;
-	    else // node is in the moddle
+	    else // node is in the middle
 	    {
 		to_delete->cp_prev->cp_next = to_delete->cp_next;
 		to_delete->cp_next->cp_prev = to_delete->cp_prev;
 	    }
-	    ins_compl_item_free(to_delete);
+	    unregister_compl_match(to_delete);
+	    if (compl_old_match == to_delete)
+		compl_old_match = NULL;
+	    if (compl_refresh_match != to_delete)
+		ins_compl_item_free(to_delete);
+	    else
+		to_delete->cp_next = to_delete->cp_prev = NULL;
 	}
 	else
 	    current = current->cp_next;
@@ -7936,12 +8093,14 @@ remove_old_matches(void)
 #endif
 
 /*
- * Retrieve completion matches using the callback function "cb" and store the
- * 'refresh:always' flag.
+ * Collect matches from "cb" and remember its 'refresh:always' flag.
+ * A manual refresh passes the current "base" because the user may have
+ * typed more since completion started.  Initial collection and automatic
+ * refresh pass NULL to use the original text at this source's start column.
  */
 #ifdef FEAT_COMPL_FUNC
     static void
-get_cpt_func_completion_matches(callback_T *cb UNUSED)
+get_cpt_func_completion_matches(callback_T *cb, char_u *base)
 {
     cpt_source_T    *cpt_src = &cpt_sources_array[cpt_sources_index];
     int		    startcol = cpt_src->cs_startcol;
@@ -7949,22 +8108,379 @@ get_cpt_func_completion_matches(callback_T *cb UNUSED)
     if (startcol == -2 || startcol == -3)
 	return;
 
-    if (set_compl_globals(startcol, curwin->w_cursor.col, TRUE) == OK)
+    if (base != NULL
+	    || set_compl_globals(startcol, curwin->w_cursor.col, TRUE) == OK)
     {
-	// Insert the leader string (previously removed) before expansion.
-	// This prevents flicker when `func` (e.g. an LSP client) is slow and
-	// calls 'sleep', which triggers out_flush().
-	if (!cpt_src->cs_refresh_always)
+	int insert_leader = base == NULL && !cpt_src->cs_refresh_always;
+
+	// Keep the typed text visible if the callback sleeps and Vim redraws.
+	if (insert_leader)
 	    ins_compl_insert_bytes(ins_compl_leader(), -1);
 
-	expand_by_function(0, cpt_compl_pattern.string, cb);
+	expand_by_function(0, base == NULL ? cpt_compl_pattern.string : base,
+		cb);
 
-	if (!cpt_src->cs_refresh_always)
+	if (insert_leader)
 	    ins_compl_delete();
 
 	cpt_src->cs_refresh_always = compl_opt_refresh_always;
 	compl_opt_refresh_always = FALSE;
     }
+}
+
+    static int
+precedes_source_match(compl_T *a, compl_T *b, int forward)
+{
+    if (a->cp_cpt_source_idx == b->cp_cpt_source_idx)
+	return a->cp_source_order < b->cp_source_order;
+    return forward ? a->cp_cpt_source_idx < b->cp_cpt_source_idx
+		   : a->cp_cpt_source_idx > b->cp_cpt_source_idx;
+}
+
+/*
+ * A refreshed source may have withdrawn the only visible copy of a word.
+ * Relink the first remaining contributor at its place in its source, without
+ * running that source again.  The match list is linear during refresh.
+ */
+    static void
+restore_hidden_matches(int forward)
+{
+    for (int i = 0; i < cpt_sources_count; ++i)
+    {
+	cpt_source_T *src = &cpt_sources_array[i];
+	compl_T *prev = NULL;
+	compl_T *at = compl_first_match;
+	compl_T **link = &src->cs_hidden;
+	src->cs_hidden_tail = NULL;
+	while (*link != NULL)
+	{
+	    compl_T *m = *link;
+	    hashitem_T *hi = hash_find(&compl_strings_ht, m->cp_str.string);
+	    if (!HASHITEM_EMPTY(hi))
+	    {
+		src->cs_hidden_tail = m;
+		link = &m->cp_next;
+		continue;
+	    }
+	    *link = m->cp_next;
+	    while (at != NULL && precedes_source_match(at, m, forward))
+	    {
+		prev = at;
+		at = at->cp_next;
+	    }
+	    m->cp_next = at;
+	    m->cp_prev = prev;
+	    if (at != NULL)
+		at->cp_prev = m;
+	    if (prev != NULL)
+		prev->cp_next = m;
+	    else
+		compl_first_match = m;
+	    prev = m;
+	    compl_strings_add(m->cp_str.string, m->cp_str.length, 0, i);
+	}
+    }
+}
+
+/*
+ * Refresh the current source.  The caller must break the cycle first
+ * because remove_old_matches() walks the list until it reaches NULL.
+ */
+    static int
+refresh_cpt_source(callback_T *cb, int manual)
+{
+    callback_T saved = {0};
+    cpt_source_T *src = &cpt_sources_array[cpt_sources_index];
+    int startcol = -2;
+    int refreshed = TRUE;
+
+    // Keep the callback alive in case findstart resets the option.
+    copy_callback(&saved, cb);
+    if (saved.cb_name == NULL)
+    {
+	// copy_callback() took a reference even though the name copy failed.
+	func_unref(cb->cb_name);
+	return FALSE;
+    }
+
+    int forward = match_at_original_text(compl_first_match);
+    clear_hidden_matches(cpt_sources_index);
+    remove_old_matches(forward);
+    int col = curwin->w_cursor.col;
+    if (get_userdefined_compl_info(col, &saved, &startcol) == OK)
+    {
+	src->cs_startcol = startcol < 0 || startcol > col ? col : startcol;
+	char_u *base = manual
+	    ? vim_strnsave(ml_get_curline() + src->cs_startcol,
+						       col - src->cs_startcol)
+	    : NULL;
+
+	compl_source_start_timer(cpt_sources_index);
+	refreshed = !manual || base != NULL;
+	if (refreshed)
+	    get_cpt_func_completion_matches(&saved, base);
+	vim_free(base);
+    }
+    else
+    {
+	src->cs_startcol = startcol == -3 ? -3 : -2;
+	if (startcol == -3)
+	    src->cs_refresh_always = FALSE;
+    }
+    restore_hidden_matches(forward);
+    free_callback(&saved);
+    return refreshed;
+}
+
+/*
+ * function() can wrap a Vim9 closure in a new Partial.  Use the Partial
+ * that owns the captured variables to identify the closure.
+ */
+    static partial_T *
+cpt_closure(partial_T *pt)
+{
+    if (pt == NULL)
+	return NULL;
+    while (pt->pt_outer_partial != NULL)
+	pt = pt->pt_outer_partial;
+    return pt->pt_outer.out_stack != NULL || pt->pt_outer.out_loop_size != 0
+	? pt : NULL;
+}
+
+typedef struct
+{
+    ufunc_T *user;
+    int	    builtin;
+} cpt_func_T;
+
+    static cpt_func_T
+cpt_callback_func(char_u *name, partial_T *pt)
+{
+    char_u fname_buf[FLEN_FIXED + 1];
+    char_u *tofree = NULL;
+    funcerror_T error = FCERR_NONE;
+    cpt_func_T id = {NULL, -1};
+
+    // A Partial can still point to its function after :delfunction.
+    if (pt != NULL && pt->pt_func != NULL)
+    {
+	if ((pt->pt_func->uf_flags & (FC_DELETED | FC_DEAD)) == 0)
+	    id.user = pt->pt_func;
+	return id;
+    }
+    if (name == NULL || *name == NUL)
+	return id;
+
+    name = fname_trans_sid(name, fname_buf, &tofree, &error);
+    if (error == FCERR_NONE)
+    {
+	id.user = find_func(name, FALSE);
+	if (id.user == NULL)
+	    id.builtin = find_internal_func(name);
+    }
+    vim_free(tofree);
+    return id;
+}
+
+/*
+ * Two sources can use the same function.  Bound arguments match by value,
+ * but the dictionary, object and captured scope must be the same instances.
+ */
+    static int
+cpt_callback_matches(callback_T *cb, cpt_func_T func, partial_T *pt)
+{
+    partial_T *other = cb->cb_partial;
+    partial_T unbound = {0};
+
+    cpt_func_T id = cpt_callback_func(cb->cb_name, other);
+    if (id.user != func.user || id.builtin != func.builtin)
+	return FALSE;
+    if (pt == NULL)
+	pt = &unbound;
+    if (other == NULL)
+	other = &unbound;
+    if (pt->pt_argc != other->pt_argc || pt->pt_dict != other->pt_dict
+	    || pt->pt_obj != other->pt_obj || cpt_closure(pt) != cpt_closure(other))
+	return FALSE;
+    for (int i = 0; i < pt->pt_argc; ++i)
+	if (!tv_equal(&pt->pt_argv[i], &other->pt_argv[i], FALSE))
+	    return FALSE;
+    return TRUE;
+}
+
+// Compare candidates from the same source independently of their menu index.
+    static int
+same_refresh_item(compl_T *a, compl_T *b)
+{
+    return a->cp_cpt_source_idx == b->cp_cpt_source_idx
+	    && STRCMP(a->cp_str.string, b->cp_str.string) == 0
+	    && a->cp_user_data.v_type == b->cp_user_data.v_type
+	    && (a->cp_user_data.v_type == VAR_UNKNOWN
+		|| tv_equal(&a->cp_user_data, &b->cp_user_data, FALSE));
+}
+
+    static int
+same_menu_text(compl_T *a, compl_T *b)
+{
+    for (int i = 0; i < CPT_COUNT; ++i)
+	if (a->cp_text[i] != b->cp_text[i]
+		&& (a->cp_text[i] == NULL || b->cp_text[i] == NULL
+		    || STRCMP(a->cp_text[i], b->cp_text[i]) != 0))
+	    return FALSE;
+    return TRUE;
+}
+
+// Locate the same occurrence among the replacement items.  A unique
+// user_data value still identifies it if the display text has changed.
+    static compl_T *
+find_refreshed_item(int ordinal, int same_data)
+{
+    compl_T *selected = NULL;
+    compl_T *unique = NULL;
+    int count = 0;
+
+    for (compl_T *m = compl_first_match; m != NULL; m = m->cp_next)
+    {
+	if (!same_refresh_item(m, compl_refresh_match))
+	    continue;
+	unique = m;
+	++count;
+	if (same_menu_text(m, compl_refresh_match) && ordinal-- == 0)
+	    selected = m;
+    }
+    if (selected == NULL && same_data == 1 && count == 1
+	    && compl_refresh_match->cp_user_data.v_type != VAR_UNKNOWN)
+	selected = unique;
+    // A failure before remove_old_matches() leaves the original linked.
+    if (compl_refresh_match->cp_next == NULL
+					 && compl_refresh_match->cp_prev == NULL)
+	ins_compl_item_free(compl_refresh_match);
+    compl_refresh_match = NULL;
+    return selected;
+}
+
+/*
+ * "complete_refresh()" function
+ */
+    void
+f_complete_refresh(typval_T *argvars, typval_T *rettv)
+{
+    typval_T *tv = &argvars[0];
+    rettv->v_type = VAR_BOOL;
+    rettv->vval.v_number = VVAL_FALSE;
+
+    if (tv->v_type != VAR_FUNC && tv->v_type != VAR_PARTIAL)
+    {
+	emsg(_(e_funcref_required));
+	return;
+    }
+    if ((State & MODE_INSERT) == 0 || !ins_compl_win_active(curwin)
+	    || cpt_sources_array == NULL || cpt_sources_index != -1
+	    || compl_first_match == NULL || compl_shown_match == NULL
+	    || compl_interrupted || text_locked())
+	return;
+    // ins_compl_delete() can stop partway through a multi-line match without
+    // reporting failure.  We'd then reinsert the leader on the wrong line.
+    if (curwin->w_cursor.lnum != compl_lnum)
+	return;
+
+    partial_T *pt = tv->v_type == VAR_PARTIAL ? tv->vval.v_partial : NULL;
+    cpt_func_T target = cpt_callback_func(
+	    tv->v_type == VAR_FUNC ? tv->vval.v_string : partial_name(pt), pt);
+    if (target.user == NULL && target.builtin < 0)
+	return;
+
+    char_u *p = curbuf->b_p_cpt;
+    callback_T *cb = NULL;
+    int idx;
+    for (idx = 0; idx < cpt_sources_count; ++idx)
+    {
+	while (*p == ',' || *p == ' ')
+	    ++p;
+	if (*p == NUL)
+	    return;
+	cb = get_callback_if_cpt_func(p, idx);
+	if (cb != NULL && cpt_callback_matches(cb, target, pt))
+	    break;
+	(void)copy_option_part(&p, IObuff, IOSIZE, ",");
+    }
+    if (idx == cpt_sources_count || !undo_allowed())
+	return;
+
+    int row = curwin->w_wrow;
+    int leftcol = curwin->w_leftcol;
+    int inserted = compl_used_match;
+    int enter_selects = compl_enter_selects;
+    int ordinal = 0;
+    int same_data = 0;
+    // With 'noinsert', Enter can accept a match even without a popup menu.
+    compl_T *selected = inserted || enter_selects || compl_selected_item >= 0
+				? compl_shown_match : find_original_text_match();
+    if (selected->cp_cpt_source_idx == idx)
+    {
+	compl_T *m = compl_first_match;
+	int before = TRUE;
+	do
+	{
+	    if (m == selected)
+		before = FALSE;
+	    if (same_refresh_item(m, selected))
+	    {
+		++same_data;
+		if (before && same_menu_text(m, selected))
+		    ++ordinal;
+	    }
+	    m = m->cp_next;
+	} while (m != NULL && !is_first_match(m));
+	compl_refresh_match = selected;
+    }
+
+    ins_compl_del_pum();
+    if (inserted || ins_compl_preinsert_effect())
+    {
+	ins_compl_delete();
+	ins_compl_insert_bytes(ins_compl_leader() + get_compl_len(), -1);
+	compl_used_match = FALSE;
+    }
+
+    ins_compl_make_linear();
+    cpt_sources_index = idx;
+    int refreshed = refresh_cpt_source(cb, TRUE);
+    cpt_sources_index = -1;
+
+    if (compl_refresh_match != NULL)
+	selected = find_refreshed_item(ordinal, same_data);
+    compl_matches = ins_compl_make_cyclic();
+    if (selected == NULL)
+	selected = find_original_text_match();
+    compl_curr_match = compl_shown_match = selected;
+    if (cot_fuzzy())
+    {
+	ins_compl_fuzzy_sort();
+	compl_shown_match = selected;
+    }
+
+    if (!compl_interrupted)
+	show_pum(row, leftcol, TRUE);
+    compl_curr_match = compl_shown_match;
+    if (inserted && compl_shown_match == selected
+	    && !match_at_original_text(selected))
+    {
+	ins_compl_delete();
+	ins_compl_insert(FALSE, FALSE);
+    }
+    else if (compl_match_array != NULL && ins_compl_leader_len() > 0
+	    && !match_at_original_text(compl_shown_match)
+	    && ins_compl_has_preinsert())
+	ins_compl_insert(TRUE, FALSE);
+    else if (compl_match_array != NULL && ins_compl_leader_len() > 0
+	    && ins_compl_preinsert_longest())
+	ins_compl_insert(TRUE, TRUE);
+    if (match_at_original_text(compl_shown_match))
+	set_vim_var_dict(VV_COMPLETED_ITEM, dict_alloc_lock(VAR_FIXED));
+    compl_enter_selects = enter_selects && compl_shown_match == selected
+					   && !match_at_original_text(selected);
+    rettv->vval.v_number = refreshed ? VVAL_TRUE : VVAL_FALSE;
 }
 #endif
 
@@ -7978,14 +8494,13 @@ cpt_compl_refresh(void)
 #ifdef FEAT_COMPL_FUNC
     char_u	*cpt;
     char_u	*p;
-    callback_T	*cb = NULL;
-    int		startcol, ret;
 
-    // Make the completion list linear (non-cyclic)
-    ins_compl_make_linear();
     // Make a copy of 'cpt' in case the buffer gets wiped out
     cpt = vim_strsave(curbuf->b_p_cpt);
+    if (cpt == NULL)
+	return;
     strip_caret_numbers_in_place(cpt);
+    ins_compl_make_linear();
 
     cpt_sources_index = 0;
     for (p = cpt; *p;)
@@ -7997,29 +8512,9 @@ cpt_compl_refresh(void)
 
 	if (cpt_sources_array[cpt_sources_index].cs_refresh_always)
 	{
-	    cb = get_callback_if_cpt_func(p, cpt_sources_index);
-	    if (cb)
-	    {
-		remove_old_matches();
-		ret = get_userdefined_compl_info(curwin->w_cursor.col, cb,
-			&startcol);
-		if (ret == FAIL)
-		{
-		    if (startcol == -3)
-			cpt_sources_array[cpt_sources_index].cs_refresh_always
-			    = FALSE;
-		    else
-			startcol = -2;
-		}
-		else if (startcol < 0 || startcol > curwin->w_cursor.col)
-		    startcol = curwin->w_cursor.col;
-		cpt_sources_array[cpt_sources_index].cs_startcol = startcol;
-		if (ret == OK)
-		{
-		    compl_source_start_timer(cpt_sources_index);
-		    get_cpt_func_completion_matches(cb);
-		}
-	    }
+	    callback_T *cb = get_callback_if_cpt_func(p, cpt_sources_index);
+	    if (cb != NULL && cb->cb_name != NULL && *cb->cb_name != NUL)
+		(void)refresh_cpt_source(cb, FALSE);
 	}
 
 	(void)copy_option_part(&p, IObuff, IOSIZE, ","); // Advance p
